@@ -11,7 +11,7 @@ import (
 
 func main() {
 	addr := getenv("STREAMY_TRANSCODER_ADDR", ":9670")
-	ffmpeg := getenv("STREAMY_TRANSCODER_FFMPEG", "ffmpeg")
+	ffmpeg := getenv("STREAMY_TRANSCODER_FFMPEG", "/opt/xcodecore/bin/xcodecore")
 
 	manager := jobs.NewManager(ffmpeg)
 	server := api.NewServer(manager)

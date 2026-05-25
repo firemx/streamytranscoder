@@ -1,0 +1,19 @@
+[Unit]
+Description=Streamy Transcoder Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/streamytranscoder
+ExecStart=/opt/streamytranscoder/bin/streamytranscoder
+Environment=STREAMY_TRANSCODER_ADDR=127.0.0.1:9670
+Environment=STREAMY_TRANSCODER_FFMPEG=/opt/xcodecore/bin/xcodecore
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

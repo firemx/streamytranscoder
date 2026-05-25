@@ -24,7 +24,20 @@ go run ./cmd/streamytranscoder
 Environment:
 
 - `STREAMY_TRANSCODER_ADDR`, default `:9670`
-- `STREAMY_TRANSCODER_FFMPEG`, default `ffmpeg`
+- `STREAMY_TRANSCODER_FFMPEG`, default `/opt/xcodecore/bin/xcodecore`
+
+## systemd
+
+Build and install the binary:
+
+```bash
+go build -o /opt/streamytranscoder/bin/streamytranscoder ./cmd/streamytranscoder
+sudo cp deploy/systemd/streamytranscoder.service /etc/systemd/system/streamytranscoder.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now streamytranscoder
+```
+
+The service listens on `127.0.0.1:9670` and uses `/opt/xcodecore/bin/xcodecore`.
 
 ## API
 
