@@ -35,12 +35,18 @@ func (s *Server) capabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"outputs":      []string{"rtmp", "srt", "rist"},
 		"excluded":     []string{"multicast", "udp", "rtp", "nic-binding"},
-		"videoCodecs":  []string{"copy", "libx264", "libx265", "libvpx-vp9", "libsvtav1", "mpeg2video"},
+		"videoCodecs":  []string{"copy", "libsvtav1", "libvpx-vp9", "libx264", "libx265", "mpeg2video"},
 		"audioCodecs":  []string{"copy", "aac", "libmp3lame", "libopus", "mp2"},
-		"bitrateModes": []string{"copy", "cbr", "vbr", "crf"},
-		"filters":      []string{"deinterlace", "scale", "loudnorm"},
-		"remoteReady":  true,
-		"serviceRole":  "remapped-output-worker",
+		"bitrateModes": []string{"copy", "cbr", "vbr"},
+		"filters":      []string{"deinterlace", "scale", "loudnorm", "logoOverlay"},
+		"logoOverlay": map[string]any{
+			"positions": map[string]any{
+				"top-left":  map[string]int{"x": 140, "y": 140, "size": 140},
+				"top-right": map[string]int{"x": 1640, "y": 140, "size": 140},
+			},
+		},
+		"remoteReady": true,
+		"serviceRole": "remapped-output-worker",
 	})
 }
 

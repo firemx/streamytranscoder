@@ -23,21 +23,32 @@ type OutputConfig struct {
 }
 
 type VideoConfig struct {
-	Codec            string `json:"codec"`
-	Bitrate          string `json:"bitrate,omitempty"`
-	Maxrate          string `json:"maxrate,omitempty"`
-	Bufsize          string `json:"bufsize,omitempty"`
-	Resolution       string `json:"resolution,omitempty"`
-	AspectRatio      string `json:"aspectRatio,omitempty"`
-	FrameRate        string `json:"frameRate,omitempty"`
-	BitrateMode      string `json:"bitrateMode,omitempty"`
-	Preset           string `json:"preset,omitempty"`
-	Profile          string `json:"profile,omitempty"`
-	Level            string `json:"level,omitempty"`
-	CRF              string `json:"crf,omitempty"`
-	Deinterlace      string `json:"deinterlace,omitempty"`
-	ScaleFilter      string `json:"scaleFilter,omitempty"`
-	KeyframeInterval string `json:"keyframeInterval,omitempty"`
+	Codec            string        `json:"codec"`
+	Bitrate          string        `json:"bitrate,omitempty"`
+	Maxrate          string        `json:"maxrate,omitempty"`
+	Bufsize          string        `json:"bufsize,omitempty"`
+	Resolution       string        `json:"resolution,omitempty"`
+	AspectRatio      string        `json:"aspectRatio,omitempty"`
+	FrameRate        string        `json:"frameRate,omitempty"`
+	BitrateMode      string        `json:"bitrateMode,omitempty"`
+	Preset           string        `json:"preset,omitempty"`
+	Profile          string        `json:"profile,omitempty"`
+	Level            string        `json:"level,omitempty"`
+	CRF              string        `json:"crf,omitempty"`
+	Deinterlace      string        `json:"deinterlace,omitempty"`
+	ScaleFilter      string        `json:"scaleFilter,omitempty"`
+	KeyframeInterval string        `json:"keyframeInterval,omitempty"`
+	LogoOverlay      OverlayConfig `json:"logoOverlay,omitempty"`
+}
+
+type OverlayConfig struct {
+	Enabled  bool    `json:"enabled,omitempty"`
+	Path     string  `json:"path,omitempty"`
+	Position string  `json:"position,omitempty"`
+	X        int     `json:"x,omitempty"`
+	Y        int     `json:"y,omitempty"`
+	Size     int     `json:"size,omitempty"`
+	Opacity  float64 `json:"opacity,omitempty"`
 }
 
 type AudioConfig struct {

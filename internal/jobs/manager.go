@@ -210,6 +210,9 @@ func buildFFmpegArgs(req JobRequest) []string {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
 	args = append(args, "-i", req.InputURL)
+	if req.Video.LogoOverlay.Enabled && strings.TrimSpace(req.Video.LogoOverlay.Path) != "" {
+		args = append(args, "-i", req.Video.LogoOverlay.Path)
+	}
 	args = append(args, videoArgs(req.Video)...)
 	args = append(args, audioArgs(req.Audio)...)
 	args = append(args, outputArgs(req)...)
@@ -243,11 +246,7 @@ func videoArgs(v VideoConfig) []string {
 	}
 
 	mode := strings.ToLower(defaultString(v.BitrateMode, "cbr"))
-	if mode == "crf" {
-		if v.CRF != "" {
-			args = append(args, "-crf", v.CRF)
-		}
-	} else if mode != "copy" && v.Bitrate != "" {
+	if mode != "copy" && v.Bitrate != "" {
 		args = append(args, "-b:v", v.Bitrate)
 		if mode == "cbr" {
 			args = append(args, "-maxrate", defaultString(v.Maxrate, v.Bitrate))
@@ -260,7 +259,9 @@ func videoArgs(v VideoConfig) []string {
 	}
 
 	filters := videoFilters(v)
-	if len(filters) > 0 {
+	if v.LogoOverlay.Enabled && strings.TrimSpace(v.LogoOverlay.Path) != "" {
+		args = append(args, overlayFilterArgs(v, filters)...)
+	} else if len(filters) > 0 {
 		args = append(args, "-vf", strings.Join(filters, ","))
 	}
 
@@ -304,6 +305,47 @@ func videoFilters(v VideoConfig) []string {
 	}
 
 	return filters
+}
+
+func overlayFilterArgs(v VideoConfig, filters []string) []string {
+	overlay := v.LogoOverlay
+	size := overlay.Size
+	if size <= 0 {
+		size = 140
+	}
+	x := overlay.X
+	y := overlay.Y
+	if overlay.Position == "top-right" && x == 0 {
+		x = 1640
+	}
+	if overlay.Position != "top-right" && x == 0 {
+		x = 140
+	}
+	if y == 0 {
+		y = 140
+	}
+	opacity := overlay.Opacity
+	if opacity < 0 {
+		opacity = 0
+	}
+	if opacity > 1 {
+		opacity = 1
+	}
+
+	baseFilter := "null"
+	if len(filters) > 0 {
+		baseFilter = strings.Join(filters, ",")
+	}
+	graph := fmt.Sprintf(
+		"[0:v]%s[base];[1:v]scale=%d:%d,format=rgba,colorchannelmixer=aa=%.3f[logo];[base][logo]overlay=%d:%d:format=auto[vout]",
+		baseFilter,
+		size,
+		size,
+		opacity,
+		x,
+		y,
+	)
+	return []string{"-filter_complex", graph, "-map", "[vout]", "-map", "0:a?"}
 }
 
 func frameRateBase(frameRate string) int {
