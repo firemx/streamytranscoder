@@ -30,18 +30,23 @@ type VideoConfig struct {
 	Resolution       string `json:"resolution,omitempty"`
 	AspectRatio      string `json:"aspectRatio,omitempty"`
 	FrameRate        string `json:"frameRate,omitempty"`
+	BitrateMode      string `json:"bitrateMode,omitempty"`
 	Preset           string `json:"preset,omitempty"`
 	Profile          string `json:"profile,omitempty"`
 	Level            string `json:"level,omitempty"`
 	CRF              string `json:"crf,omitempty"`
+	Deinterlace      string `json:"deinterlace,omitempty"`
+	ScaleFilter      string `json:"scaleFilter,omitempty"`
 	KeyframeInterval string `json:"keyframeInterval,omitempty"`
 }
 
 type AudioConfig struct {
-	Codec      string `json:"codec"`
-	Bitrate    string `json:"bitrate,omitempty"`
-	SampleRate string `json:"sampleRate,omitempty"`
-	Channels   string `json:"channels,omitempty"`
+	Codec          string `json:"codec"`
+	Bitrate        string `json:"bitrate,omitempty"`
+	SampleRate     string `json:"sampleRate,omitempty"`
+	Channels       string `json:"channels,omitempty"`
+	Loudnorm       bool   `json:"loudnorm,omitempty"`
+	LoudnormTarget string `json:"loudnormTarget,omitempty"`
 }
 
 type RestartConfig struct {

@@ -33,12 +33,14 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) capabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"outputs":     []string{"rtmp", "srt", "rist"},
-		"excluded":    []string{"multicast", "udp", "rtp", "nic-binding"},
-		"videoCodecs": []string{"copy", "libx264", "libx265", "libvpx-vp9", "mpeg2video"},
-		"audioCodecs": []string{"copy", "aac", "libmp3lame", "libopus", "mp2"},
-		"remoteReady": true,
-		"serviceRole": "remapped-output-worker",
+		"outputs":      []string{"rtmp", "srt", "rist"},
+		"excluded":     []string{"multicast", "udp", "rtp", "nic-binding"},
+		"videoCodecs":  []string{"copy", "libx264", "libx265", "libvpx-vp9", "libsvtav1", "mpeg2video"},
+		"audioCodecs":  []string{"copy", "aac", "libmp3lame", "libopus", "mp2"},
+		"bitrateModes": []string{"copy", "cbr", "vbr", "crf"},
+		"filters":      []string{"deinterlace", "scale", "loudnorm"},
+		"remoteReady":  true,
+		"serviceRole":  "remapped-output-worker",
 	})
 }
 

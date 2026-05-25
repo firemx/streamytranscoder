@@ -222,6 +222,7 @@ func videoArgs(v VideoConfig) []string {
 	if codec == "copy" {
 		return args
 	}
+
 	if v.Preset != "" {
 		args = append(args, "-preset", v.Preset)
 	} else if codec == "libx264" || codec == "libx265" {
@@ -237,32 +238,32 @@ func videoArgs(v VideoConfig) []string {
 		if v.Level != "" {
 			args = append(args, "-level", v.Level)
 		}
-		if v.CRF != "" {
-			args = append(args, "-crf", v.CRF)
-		}
 	} else if codec == "libx265" {
 		args = append(args, "-tune", "zerolatency")
+	}
+
+	mode := strings.ToLower(defaultString(v.BitrateMode, "cbr"))
+	if mode == "crf" {
 		if v.CRF != "" {
 			args = append(args, "-crf", v.CRF)
 		}
-	}
-	if v.Bitrate != "" {
+	} else if mode != "copy" && v.Bitrate != "" {
 		args = append(args, "-b:v", v.Bitrate)
-	}
-	if v.Maxrate != "" {
-		args = append(args, "-maxrate", v.Maxrate)
-	}
-	if v.Bufsize != "" {
-		args = append(args, "-bufsize", v.Bufsize)
-	}
-	if v.Resolution != "" && v.Resolution != "copy" {
-		height := strings.TrimSuffix(v.Resolution, "p")
-		if strings.Contains(v.Resolution, "x") {
-			args = append(args, "-vf", "scale="+v.Resolution)
-		} else {
-			args = append(args, "-vf", "scale=-2:"+height)
+		if mode == "cbr" {
+			args = append(args, "-maxrate", defaultString(v.Maxrate, v.Bitrate))
+			if v.Bufsize != "" {
+				args = append(args, "-bufsize", v.Bufsize)
+			}
+		} else if mode == "vbr" && v.Maxrate != "" {
+			args = append(args, "-maxrate", v.Maxrate)
 		}
 	}
+
+	filters := videoFilters(v)
+	if len(filters) > 0 {
+		args = append(args, "-vf", strings.Join(filters, ","))
+	}
+
 	if v.AspectRatio != "" && v.AspectRatio != "copy" {
 		args = append(args, "-aspect", strings.ReplaceAll(v.AspectRatio, ":", "/"))
 	}
@@ -271,10 +272,49 @@ func videoArgs(v VideoConfig) []string {
 	}
 	if v.KeyframeInterval != "" && v.KeyframeInterval != "copy" {
 		if seconds, err := strconv.Atoi(v.KeyframeInterval); err == nil && seconds > 0 {
-			args = append(args, "-g", strconv.Itoa(seconds*25))
+			args = append(args, "-g", strconv.Itoa(seconds*frameRateBase(v.FrameRate)))
 		}
 	}
 	return args
+}
+
+func videoFilters(v VideoConfig) []string {
+	var filters []string
+	switch strings.ToLower(v.Deinterlace) {
+	case "yadif":
+		filters = append(filters, "yadif")
+	case "yadif2x":
+		filters = append(filters, "yadif=mode=send_field")
+	case "bwdif":
+		filters = append(filters, "bwdif")
+	}
+
+	if v.Resolution != "" && v.Resolution != "copy" {
+		scale := ""
+		if strings.Contains(v.Resolution, "x") {
+			scale = "scale=" + v.Resolution
+		} else {
+			height := strings.TrimSuffix(v.Resolution, "p")
+			scale = "scale=-2:" + height
+		}
+		if filter := strings.TrimSpace(v.ScaleFilter); filter != "" && filter != "copy" {
+			scale += ":flags=" + filter
+		}
+		filters = append(filters, scale)
+	}
+
+	return filters
+}
+
+func frameRateBase(frameRate string) int {
+	if frameRate == "" || frameRate == "copy" {
+		return 25
+	}
+	rate, err := strconv.ParseFloat(strings.ReplaceAll(frameRate, ",", "."), 64)
+	if err != nil || rate <= 0 {
+		return 25
+	}
+	return int(rate + 0.5)
 }
 
 func audioArgs(a AudioConfig) []string {
@@ -288,6 +328,10 @@ func audioArgs(a AudioConfig) []string {
 	}
 	if codec != "copy" && a.Channels != "" {
 		args = append(args, "-ac", a.Channels)
+	}
+	if codec != "copy" && a.Loudnorm {
+		target := defaultString(a.LoudnormTarget, "-23")
+		args = append(args, "-af", fmt.Sprintf("loudnorm=I=%s:TP=-2:LRA=7", target))
 	}
 	return args
 }
