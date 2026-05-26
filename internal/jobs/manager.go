@@ -22,11 +22,13 @@ type Manager struct {
 }
 
 type Job struct {
-	request JobRequest
-	status  JobStatus
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	mu      sync.RWMutex
+	request  JobRequest
+	status   JobStatus
+	cmd      *exec.Cmd
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopping bool
+	mu       sync.RWMutex
 }
 
 func NewManager(ffmpeg string) *Manager {
@@ -53,6 +55,7 @@ func (m *Manager) Start(req JobRequest) (JobStatus, error) {
 	now := time.Now().UTC()
 	job := &Job{
 		request: req,
+		done:    make(chan struct{}),
 		status: JobStatus{
 			ID:             req.ID,
 			ChannelID:      req.ChannelID,
@@ -75,16 +78,18 @@ func (m *Manager) Start(req JobRequest) (JobStatus, error) {
 }
 
 func (m *Manager) Stop(id string) error {
-	m.mu.Lock()
+	m.mu.RLock()
 	job := m.jobs[id]
-	if job != nil {
-		delete(m.jobs, id)
-	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if job == nil {
 		return nil
 	}
 	job.stop("stopped")
+	m.mu.Lock()
+	if m.jobs[id] == job {
+		delete(m.jobs, id)
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -109,10 +114,11 @@ func (m *Manager) List() []JobStatus {
 }
 
 func (m *Manager) run(job *Job) {
+	defer close(job.done)
+
 	req := job.request
 	args := buildFFmpegArgs(req)
 	ctx, cancel := context.WithCancel(context.Background())
-	job.cancel = cancel
 	cmd := exec.CommandContext(ctx, m.ffmpeg, args...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -120,7 +126,15 @@ func (m *Manager) run(job *Job) {
 		return
 	}
 	cmd.Stdout = nil
+	job.mu.Lock()
+	job.cancel = cancel
 	job.cmd = cmd
+	if job.stopping {
+		job.mu.Unlock()
+		cancel()
+		return
+	}
+	job.mu.Unlock()
 
 	log.Printf("starting job %s: %s %s", req.ID, m.ffmpeg, strings.Join(args, " "))
 	if err := cmd.Start(); err != nil {
@@ -185,23 +199,35 @@ func (j *Job) fail(err error) {
 }
 
 func (j *Job) stop(state string) {
-	if j.cancel != nil {
-		j.cancel()
-	}
-	if j.cmd != nil && j.cmd.Process != nil {
-		_ = j.cmd.Process.Signal(syscall.SIGTERM)
-		time.AfterFunc(5*time.Second, func() {
-			if j.cmd.ProcessState == nil || !j.cmd.ProcessState.Exited() {
-				_ = j.cmd.Process.Kill()
-			}
-		})
-	}
 	j.mu.Lock()
+	j.stopping = true
+	cancel := j.cancel
+	cmd := j.cmd
 	now := time.Now().UTC()
 	j.status.State = state
 	j.status.StoppedAt = &now
 	j.status.LastSeenAt = &now
 	j.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-j.done:
+			return
+		case <-time.After(5 * time.Second):
+			if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
+				_ = cmd.Process.Kill()
+			}
+		}
+	}
+
+	select {
+	case <-j.done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 func buildFFmpegArgs(req JobRequest) []string {
