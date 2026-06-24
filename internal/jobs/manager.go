@@ -11,516 +11,431 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
 type Manager struct {
-	ffmpeg string
-	mu     sync.RWMutex
-	jobs   map[string]*Job
+	cfg  Config
+	mu   sync.Mutex
+	jobs map[string]*job
 }
 
-type Job struct {
-	request  JobRequest
-	status   JobStatus
-	cmd      *exec.Cmd
-	cancel   context.CancelFunc
-	done     chan struct{}
-	stopping bool
-	mu       sync.RWMutex
+type job struct {
+	req    JobRequest
+	cancel context.CancelFunc
+	state  JobState
 }
 
-func NewManager(ffmpeg string) *Manager {
-	return &Manager{ffmpeg: ffmpeg, jobs: map[string]*Job{}}
+func NewManager(cfg Config) *Manager {
+	if cfg.Mode == "" {
+		cfg.Mode = ModePusher
+	}
+	return &Manager{cfg: cfg, jobs: make(map[string]*job)}
 }
 
-func (m *Manager) Start(req JobRequest) (JobStatus, error) {
-	req.ID = strings.TrimSpace(req.ID)
+func (m *Manager) Start(req JobRequest) (JobState, error) {
+	req.normalize()
 	if req.ID == "" {
-		return JobStatus{}, errors.New("job id is required")
+		return JobState{}, errors.New("id is required")
 	}
-	if strings.TrimSpace(req.InputURL) == "" {
-		return JobStatus{}, errors.New("inputUrl is required")
+	if req.InputURL == "" {
+		return JobState{}, errors.New("inputUrl/sourceUrl is required")
 	}
-	if strings.TrimSpace(req.Output.URL) == "" {
-		return JobStatus{}, errors.New("output.url is required")
-	}
-	if !isSupportedProtocol(req.Output.Protocol) {
-		return JobStatus{}, fmt.Errorf("unsupported output protocol %q", req.Output.Protocol)
+	if req.Output.Protocol == "" || req.Output.URL == "" {
+		return JobState{}, errors.New("output protocol and url are required")
 	}
 
-	_ = m.Stop(req.ID)
+	if _, ok := m.Stop(req.ID); ok {
+		time.Sleep(150 * time.Millisecond)
+	}
 
-	now := time.Now().UTC()
-	job := &Job{
-		request: req,
-		done:    make(chan struct{}),
-		status: JobStatus{
-			ID:             req.ID,
-			ChannelID:      req.ChannelID,
-			State:          "starting",
-			InputURL:       req.InputURL,
-			OutputProtocol: normalizeProtocol(req.Output.Protocol),
-			OutputURL:      req.Output.URL,
-			StartedAt:      &now,
-			LastSeenAt:     &now,
-			Metadata:       req.Metadata,
+	args, err := m.buildArgs(req)
+	if err != nil {
+		return JobState{}, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	j := &job{
+		req:    req,
+		cancel: cancel,
+		state: JobState{
+			ID:        req.ID,
+			State:     "connecting",
+			Stats:     map[string]any{},
+			StartedAt: nowString(),
+			UpdatedAt: nowString(),
+			Args:      args,
 		},
 	}
 
 	m.mu.Lock()
-	m.jobs[req.ID] = job
+	m.jobs[req.ID] = j
 	m.mu.Unlock()
 
-	go m.run(job)
-	return job.Status(), nil
+	go m.run(ctx, j)
+	return j.state, nil
 }
 
-func (m *Manager) Stop(id string) error {
-	m.mu.RLock()
-	job := m.jobs[id]
-	m.mu.RUnlock()
-	if job == nil {
-		return nil
-	}
-	job.stop("stopped")
+func (m *Manager) Get(id string) (JobState, bool) {
 	m.mu.Lock()
-	if m.jobs[id] == job {
-		delete(m.jobs, id)
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return JobState{}, false
 	}
+	return j.state, true
+}
+
+func (m *Manager) Stop(id string) (JobState, bool) {
+	m.mu.Lock()
+	j, ok := m.jobs[id]
+	if !ok {
+		m.mu.Unlock()
+		return JobState{}, false
+	}
+	j.cancel()
+	j.state.State = "stopped"
+	j.state.UpdatedAt = nowString()
+	state := j.state
+	delete(m.jobs, id)
 	m.mu.Unlock()
-	return nil
+	return state, true
 }
 
-func (m *Manager) Get(id string) (JobStatus, bool) {
-	m.mu.RLock()
-	job := m.jobs[id]
-	m.mu.RUnlock()
-	if job == nil {
-		return JobStatus{}, false
-	}
-	return job.Status(), true
-}
-
-func (m *Manager) List() []JobStatus {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]JobStatus, 0, len(m.jobs))
-	for _, job := range m.jobs {
-		out = append(out, job.Status())
-	}
-	return out
-}
-
-func (m *Manager) run(job *Job) {
-	defer close(job.done)
-
-	req := job.request
-	args := buildFFmpegArgs(req)
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, m.ffmpeg, args...)
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		job.fail(err)
-		return
-	}
-	cmd.Stdout = nil
-	job.mu.Lock()
-	job.cancel = cancel
-	job.cmd = cmd
-	if job.stopping {
-		job.mu.Unlock()
-		cancel()
-		return
-	}
-	job.mu.Unlock()
-
-	log.Printf("starting job %s: %s %s", req.ID, m.ffmpeg, strings.Join(args, " "))
-	if err := cmd.Start(); err != nil {
-		job.fail(err)
-		return
-	}
-	job.setState("running")
-
-	go scanProgress(stderr, func(stats ProgressStats) {
-		job.updateStats(stats)
-	})
-
-	err = cmd.Wait()
-	if ctx.Err() == context.Canceled {
-		return
-	}
-	exitCode := exitCode(err)
-	job.mu.Lock()
-	now := time.Now().UTC()
-	job.status.StoppedAt = &now
-	job.status.LastSeenAt = &now
-	job.status.ExitCode = &exitCode
-	if err != nil {
-		job.status.State = "error"
-		job.status.LastError = err.Error()
-	} else {
-		job.status.State = "complete"
-	}
-	job.mu.Unlock()
-}
-
-func (j *Job) Status() JobStatus {
-	j.mu.RLock()
-	defer j.mu.RUnlock()
-	return j.status
-}
-
-func (j *Job) setState(state string) {
-	j.mu.Lock()
-	now := time.Now().UTC()
-	j.status.State = state
-	j.status.LastSeenAt = &now
-	j.mu.Unlock()
-}
-
-func (j *Job) updateStats(stats ProgressStats) {
-	j.mu.Lock()
-	now := time.Now().UTC()
-	j.status.LastSeenAt = &now
-	j.status.Stats = stats
-	j.mu.Unlock()
-}
-
-func (j *Job) fail(err error) {
-	j.mu.Lock()
-	now := time.Now().UTC()
-	j.status.State = "error"
-	j.status.LastError = err.Error()
-	j.status.StoppedAt = &now
-	j.status.LastSeenAt = &now
-	j.mu.Unlock()
-}
-
-func (j *Job) stop(state string) {
-	j.mu.Lock()
-	j.stopping = true
-	cancel := j.cancel
-	cmd := j.cmd
-	now := time.Now().UTC()
-	j.status.State = state
-	j.status.StoppedAt = &now
-	j.status.LastSeenAt = &now
-	j.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+func (m *Manager) run(ctx context.Context, j *job) {
+	backoff := 2 * time.Second
+	for {
 		select {
-		case <-j.done:
+		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
-			if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
-				_ = cmd.Process.Kill()
+		default:
+		}
+
+		bin := m.binaryFor(j.req.Output.Protocol)
+		args, err := m.buildArgs(j.req)
+		if err != nil {
+			m.update(j.req.ID, func(s *JobState) {
+				s.State = "failed"
+				s.LastError = err.Error()
+			})
+			return
+		}
+
+		cmd := exec.CommandContext(ctx, bin, args...)
+		stderr, err := cmd.StderrPipe()
+		if err != nil {
+			m.markRetry(j, err, backoff)
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		cmd.Stdout = nil
+
+		m.update(j.req.ID, func(s *JobState) {
+			s.State = "connecting"
+			s.Attempts++
+			s.Args = args
+			s.UpdatedAt = nowString()
+		})
+		log.Printf("starting job %s: %s %s", j.req.ID, bin, strings.Join(args, " "))
+
+		if err := cmd.Start(); err != nil {
+			m.markRetry(j, err, backoff)
+			backoff = nextBackoff(backoff)
+			continue
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			scanner := bufio.NewScanner(stderr)
+			for scanner.Scan() {
+				m.consumeProgress(j.req.ID, scanner.Text())
 			}
+		}()
+		go func() { done <- cmd.Wait() }()
+
+		select {
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+			return
+		case err := <-done:
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				m.update(j.req.ID, func(s *JobState) {
+					s.State = "stopped"
+					s.UpdatedAt = nowString()
+				})
+				return
+			}
+			m.markRetry(j, err, backoff)
+			backoff = nextBackoff(backoff)
 		}
 	}
+}
 
-	select {
-	case <-j.done:
-	case <-time.After(5 * time.Second):
+func (m *Manager) update(id string, fn func(*JobState)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[id]; ok {
+		fn(&j.state)
+		j.state.UpdatedAt = nowString()
 	}
 }
 
-func buildFFmpegArgs(req JobRequest) []string {
-	args := []string{"-hide_banner", "-v", "info", "-stats", "-progress", "pipe:2"}
-	if strings.HasPrefix(strings.ToLower(req.InputURL), "rtsp://") {
-		args = append(args, "-rtsp_transport", "tcp")
+func (m *Manager) consumeProgress(id string, line string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
 	}
-	args = append(args, "-i", req.InputURL)
-	if req.Video.LogoOverlay.Enabled && strings.TrimSpace(req.Video.LogoOverlay.Path) != "" {
+	parts := strings.SplitN(line, "=", 2)
+	if len(parts) != 2 {
+		if strings.Contains(strings.ToLower(line), "error") || strings.Contains(strings.ToLower(line), "failed") {
+			m.update(id, func(s *JobState) { s.LastError = line })
+		}
+		return
+	}
+	key, value := parts[0], parts[1]
+	m.update(id, func(s *JobState) {
+		if s.Stats == nil {
+			s.Stats = map[string]any{}
+		}
+		s.Stats[key] = value
+		if key == "bitrate" {
+			s.Stats["currentKbps"] = bitrateToKbps(value)
+		}
+		if key == "bitrate" || key == "frame" || key == "total_size" || key == "out_time_ms" {
+			s.State = "running"
+			s.LastSeenAt = nowString()
+		}
+	})
+}
+
+func (m *Manager) markRetry(j *job, err error, backoff time.Duration) {
+	m.update(j.req.ID, func(s *JobState) {
+		s.State = "retrying"
+		s.LastError = err.Error()
+	})
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-time.After(backoff):
+	}
+}
+
+func nextBackoff(current time.Duration) time.Duration {
+	next := current * 2
+	if next > 30*time.Second {
+		return 30 * time.Second
+	}
+	return next
+}
+
+func (m *Manager) binaryFor(protocol string) string {
+	switch strings.ToLower(protocol) {
+	case "srt":
+		if m.cfg.SRTBin != "" {
+			return m.cfg.SRTBin
+		}
+	case "rist":
+		if m.cfg.RISTBin != "" {
+			return m.cfg.RISTBin
+		}
+	case "rtmp":
+		if m.cfg.RTMPBin != "" {
+			return m.cfg.RTMPBin
+		}
+	}
+	return m.cfg.DefaultBin
+}
+
+func (m *Manager) buildArgs(req JobRequest) ([]string, error) {
+	args := []string{"-hide_banner", "-v", "info", "-stats", "-progress", "pipe:2", "-rtsp_transport", "tcp", "-i", req.InputURL}
+	if m.cfg.Mode == ModeTranscoder && req.Video.LogoOverlay.Enabled && req.Video.LogoOverlay.Path != "" && req.Video.Codec != "copy" {
 		args = append(args, "-i", req.Video.LogoOverlay.Path)
 	}
-	args = append(args, videoArgs(req.Video)...)
-	args = append(args, audioArgs(req.Audio)...)
-	args = append(args, outputArgs(req)...)
-	return args
-}
-
-func videoArgs(v VideoConfig) []string {
-	codec := defaultString(v.Codec, "copy")
-	args := []string{"-c:v", codec}
-	if codec == "copy" {
-		return args
-	}
-
-	if v.Preset != "" {
-		args = append(args, "-preset", v.Preset)
-	} else if codec == "libx264" || codec == "libx265" {
-		args = append(args, "-preset", "medium")
-	}
-	if codec == "libx264" {
-		args = append(args, "-tune", "zerolatency")
-		if v.Profile != "" {
-			args = append(args, "-profile:v", v.Profile)
-		} else {
-			args = append(args, "-profile:v", "high")
-		}
-		if v.Level != "" {
-			args = append(args, "-level", v.Level)
-		}
-	} else if codec == "libx265" {
-		args = append(args, "-tune", "zerolatency")
-	}
-
-	mode := strings.ToLower(defaultString(v.BitrateMode, "cbr"))
-	if mode != "copy" && v.Bitrate != "" {
-		args = append(args, "-b:v", v.Bitrate)
-		if mode == "cbr" {
-			args = append(args, "-maxrate", defaultString(v.Maxrate, v.Bitrate))
-			if v.Bufsize != "" {
-				args = append(args, "-bufsize", v.Bufsize)
-			}
-		} else if mode == "vbr" && v.Maxrate != "" {
-			args = append(args, "-maxrate", v.Maxrate)
-		}
-	}
-
-	filters := videoFilters(v)
-	if v.LogoOverlay.Enabled && strings.TrimSpace(v.LogoOverlay.Path) != "" {
-		args = append(args, overlayFilterArgs(v, filters)...)
-	} else if len(filters) > 0 {
-		args = append(args, "-vf", strings.Join(filters, ","))
-	}
-
-	if v.AspectRatio != "" && v.AspectRatio != "copy" {
-		args = append(args, "-aspect", strings.ReplaceAll(v.AspectRatio, ":", "/"))
-	}
-	if v.FrameRate != "" && v.FrameRate != "copy" {
-		args = append(args, "-r", v.FrameRate)
-	}
-	if v.KeyframeInterval != "" && v.KeyframeInterval != "copy" {
-		if seconds, err := strconv.Atoi(v.KeyframeInterval); err == nil && seconds > 0 {
-			args = append(args, "-g", strconv.Itoa(seconds*frameRateBase(v.FrameRate)))
-		}
-	}
-	return args
-}
-
-func videoFilters(v VideoConfig) []string {
-	var filters []string
-	switch strings.ToLower(v.Deinterlace) {
-	case "yadif":
-		filters = append(filters, "yadif")
-	case "yadif2x":
-		filters = append(filters, "yadif=mode=send_field")
-	case "bwdif":
-		filters = append(filters, "bwdif")
-	}
-
-	if v.Resolution != "" && v.Resolution != "copy" {
-		scale := ""
-		if strings.Contains(v.Resolution, "x") {
-			scale = "scale=" + v.Resolution
-		} else {
-			height := strings.TrimSuffix(v.Resolution, "p")
-			scale = "scale=-2:" + height
-		}
-		if filter := strings.TrimSpace(v.ScaleFilter); filter != "" && filter != "copy" {
-			scale += ":flags=" + filter
-		}
-		filters = append(filters, scale)
-	}
-
-	return filters
-}
-
-func overlayFilterArgs(v VideoConfig, filters []string) []string {
-	overlay := v.LogoOverlay
-	size := overlay.Size
-	if size <= 0 {
-		size = 140
-	}
-	x := overlay.X
-	y := overlay.Y
-	if overlay.Position == "top-right" && x == 0 {
-		x = 1640
-	}
-	if overlay.Position != "top-right" && x == 0 {
-		x = 140
-	}
-	if y == 0 {
-		y = 140
-	}
-	opacity := overlay.Opacity
-	if opacity < 0 {
-		opacity = 0
-	}
-	if opacity > 1 {
-		opacity = 1
-	}
-
-	baseFilter := "null"
-	if len(filters) > 0 {
-		baseFilter = strings.Join(filters, ",")
-	}
-	graph := fmt.Sprintf(
-		"[0:v]%s[base];[1:v]scale=%d:%d,format=rgba,colorchannelmixer=aa=%.3f[logo];[base][logo]overlay=%d:%d:format=auto[vout]",
-		baseFilter,
-		size,
-		size,
-		opacity,
-		x,
-		y,
-	)
-	return []string{"-filter_complex", graph, "-map", "[vout]", "-map", "0:a?"}
-}
-
-func frameRateBase(frameRate string) int {
-	if frameRate == "" || frameRate == "copy" {
-		return 25
-	}
-	rate, err := strconv.ParseFloat(strings.ReplaceAll(frameRate, ",", "."), 64)
-	if err != nil || rate <= 0 {
-		return 25
-	}
-	return int(rate + 0.5)
-}
-
-func audioArgs(a AudioConfig) []string {
-	codec := defaultString(a.Codec, "copy")
-	args := []string{"-c:a", codec}
-	if codec != "copy" && a.Bitrate != "" {
-		args = append(args, "-b:a", a.Bitrate)
-	}
-	if codec != "copy" && a.SampleRate != "" {
-		args = append(args, "-ar", a.SampleRate)
-	}
-	if codec != "copy" && a.Channels != "" {
-		args = append(args, "-ac", a.Channels)
-	}
-	if codec != "copy" && a.Loudnorm {
-		target := defaultString(a.LoudnormTarget, "-23")
-		args = append(args, "-af", fmt.Sprintf("loudnorm=I=%s:TP=-2:LRA=7", target))
-	}
-	return args
-}
-
-func outputArgs(req JobRequest) []string {
-	format := "mpegts"
-	if normalizeProtocol(req.Output.Protocol) == "rtmp" {
-		format = "flv"
-	}
-	return append([]string{"-flags", "low_delay", "-flush_packets", "1", "-f", format}, outputURL(req.Output))
-}
-
-func outputURL(out OutputConfig) string {
-	protocol := normalizeProtocol(out.Protocol)
-	if protocol != "srt" && protocol != "rist" {
-		return out.URL
-	}
-	parsed, err := url.Parse(out.URL)
-	if err != nil {
-		return out.URL
-	}
-	q := parsed.Query()
-	if protocol == "srt" {
-		if q.Get("latency") == "" {
-			q.Set("latency", "750")
-		}
-		if out.StreamID != "" {
-			q.Set("streamid", out.StreamID)
-		}
-		if out.Passphrase != "" {
-			q.Set("passphrase", out.Passphrase)
-		}
+	if m.cfg.Mode == ModePusher {
+		args = append(args, "-c:v", "copy", "-c:a", "copy")
 	} else {
-		if q.Get("buffer_size") == "" {
-			q.Set("buffer_size", "1500")
+		args = append(args, buildTranscodeArgs(req)...)
+	}
+	args = append(args, "-flags", "low_delay", "-flush_packets", "1")
+	format, dest, err := outputTarget(req)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, "-f", format, dest)
+	return args, nil
+}
+
+func buildTranscodeArgs(req JobRequest) []string {
+	videoCodec := valueOr(req.Video.Codec, "copy")
+	audioCodec := valueOr(req.Audio.Codec, "copy")
+	args := []string{"-c:v", videoCodec}
+	if videoCodec != "copy" {
+		if req.Video.Preset != "" {
+			args = append(args, "-preset", req.Video.Preset)
+		} else if videoCodec == "libx264" || videoCodec == "libx265" {
+			args = append(args, "-preset", "medium")
 		}
-		if q.Get("rist_profile") == "" {
-			q.Set("rist_profile", "main")
+		if videoCodec == "libx264" || videoCodec == "libx265" {
+			args = append(args, "-tune", "zerolatency")
 		}
-		if out.Secret != "" {
-			q.Set("secret", out.Secret)
+		if req.Video.Profile != "" && videoCodec == "libx264" {
+			args = append(args, "-profile:v", req.Video.Profile)
+		}
+		if req.Video.Level != "" && videoCodec == "libx264" {
+			args = append(args, "-level", req.Video.Level)
+		}
+		if req.Video.Bitrate != "" {
+			args = append(args, "-b:v", req.Video.Bitrate)
+		}
+		if req.Video.Maxrate != "" {
+			args = append(args, "-maxrate", req.Video.Maxrate)
+		}
+		if req.Video.FrameRate != "" && req.Video.FrameRate != "copy" {
+			args = append(args, "-r", req.Video.FrameRate)
+		}
+		args = append(args, buildVideoFilters(req)...)
+	}
+	args = append(args, "-c:a", audioCodec)
+	if audioCodec != "copy" {
+		if req.Audio.Bitrate != "" {
+			args = append(args, "-b:a", req.Audio.Bitrate)
+		}
+		if req.Audio.SampleRate != "" {
+			args = append(args, "-ar", req.Audio.SampleRate)
+		}
+		if req.Audio.Channels != "" {
+			args = append(args, "-ac", req.Audio.Channels)
 		}
 	}
-	parsed.RawQuery = q.Encode()
+	return args
+}
+
+func buildVideoFilters(req JobRequest) []string {
+	filters := make([]string, 0, 2)
+	if boolish(req.Video.Deinterlace) {
+		filters = append(filters, "yadif")
+	}
+	if req.Video.Resolution != "" && req.Video.Resolution != "copy" {
+		height := strings.TrimSuffix(req.Video.Resolution, "p")
+		filters = append(filters, "scale=-2:"+height)
+	}
+
+	logo := req.Video.LogoOverlay
+	if logo.Enabled && logo.Path != "" {
+		size := logo.Size
+		if size <= 0 {
+			size = 140
+		}
+		opacity := logo.Opacity
+		if opacity <= 0 || opacity > 1 {
+			opacity = 1
+		}
+		base := "[0:v]"
+		filterPrefix := ""
+		if len(filters) > 0 {
+			filterPrefix = fmt.Sprintf("[0:v]%s[base];", strings.Join(filters, ","))
+			base = "[base]"
+		}
+		filter := fmt.Sprintf(
+			"%s[1:v]format=rgba,colorchannelmixer=aa=%.3f,scale=%d:%d[logo];%s[logo]overlay=%d:%d[v]",
+			filterPrefix,
+			opacity,
+			size,
+			size,
+			base,
+			logo.X,
+			logo.Y,
+		)
+		return []string{"-filter_complex", filter, "-map", "[v]", "-map", "0:a?"}
+	}
+
+	if len(filters) == 0 {
+		return nil
+	}
+	return []string{"-vf", strings.Join(filters, ",")}
+}
+
+func outputTarget(req JobRequest) (string, string, error) {
+	protocol := strings.ToLower(req.Output.Protocol)
+	dest := req.Output.URL
+	switch protocol {
+	case "rtmp":
+		return "flv", dest, nil
+	case "srt":
+		dest = addQuery(dest, "streamid", req.Output.StreamID)
+		dest = addQuery(dest, "passphrase", req.Output.Passphrase)
+		return "mpegts", dest, nil
+	case "rist":
+		dest = addQuery(dest, "secret", req.Output.Secret)
+		return "mpegts", dest, nil
+	default:
+		return "", "", fmt.Errorf("unsupported protocol %q", protocol)
+	}
+}
+
+func addQuery(raw, key, value string) string {
+	if value == "" || raw == "" {
+		return raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	query := parsed.Query()
+	if query.Get(key) == "" {
+		query.Set(key, value)
+	}
+	parsed.RawQuery = query.Encode()
 	return parsed.String()
 }
 
-func scanProgress(pipe any, update func(ProgressStats)) {
-	reader, ok := pipe.(interface{ Read([]byte) (int, error) })
-	if !ok {
-		return
+func valueOr(value, fallback string) string {
+	if value == "" {
+		return fallback
 	}
-	scanner := bufio.NewScanner(reader)
-	stats := ProgressStats{}
-	for scanner.Scan() {
-		line := scanner.Text()
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "frame":
-			stats.Frame = value
-		case "fps":
-			stats.FPS = value
-		case "bitrate":
-			stats.Bitrate = value
-			stats.CurrentKbps = parseProgressKbps(value)
-		case "speed":
-			stats.Speed = value
-		case "out_time":
-			stats.OutTime = value
-		}
-		update(stats)
-	}
+	return value
 }
 
-func parseProgressKbps(raw string) float64 {
-	value := strings.TrimSpace(strings.ToLower(raw))
-	value = strings.TrimSuffix(value, "bits/s")
-	value = strings.TrimSuffix(value, "bit/s")
-	value = strings.TrimSpace(value)
-	multiplier := 1.0
-	if strings.HasSuffix(value, "k") {
-		multiplier = 1
-		value = strings.TrimSuffix(value, "k")
-	} else if strings.HasSuffix(value, "m") {
-		multiplier = 1000
-		value = strings.TrimSuffix(value, "m")
-	}
-	parsed, _ := strconv.ParseFloat(strings.TrimSpace(value), 64)
-	return parsed * multiplier
-}
-
-func isSupportedProtocol(protocol string) bool {
-	switch normalizeProtocol(protocol) {
-	case "rtmp", "srt", "rist":
-		return true
+func boolish(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true" || v == "1" || v == "on"
 	default:
 		return false
 	}
 }
 
-func normalizeProtocol(protocol string) string {
-	return strings.ToLower(strings.TrimSpace(protocol))
+func bitrateToKbps(value string) float64 {
+	value = strings.TrimSpace(strings.ToLower(value))
+	value = strings.TrimSuffix(value, "kbits/s")
+	value = strings.TrimSpace(value)
+	num, _ := strconv.ParseFloat(value, 64)
+	return num
 }
 
-func defaultString(value, fallback string) string {
-	if strings.TrimSpace(value) == "" {
-		return fallback
+func (r *JobRequest) normalize() {
+	if r.InputURL == "" {
+		r.InputURL = r.SourceURL
 	}
-	return strings.TrimSpace(value)
-}
-
-func exitCode(err error) int {
-	if err == nil {
-		return 0
+	if r.Output.Protocol == "" {
+		r.Output.Protocol = r.Protocol
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
+	if r.Output.URL == "" {
+		r.Output.URL = r.Destination
 	}
-	return -1
+	if r.Output.StreamID == "" {
+		r.Output.StreamID = r.StreamID
+	}
+	if r.Output.Passphrase == "" {
+		r.Output.Passphrase = r.Passphrase
+	}
+	if r.Output.Secret == "" {
+		r.Output.Secret = r.Secret
+	}
 }
