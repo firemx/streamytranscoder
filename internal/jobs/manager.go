@@ -103,7 +103,7 @@ func (m *Manager) Stop(id string) (JobState, bool) {
 }
 
 func (m *Manager) run(ctx context.Context, j *job) {
-	backoff := 2 * time.Second
+	backoff := 4 * time.Second
 	for {
 		select {
 		case <-ctx.Done():
@@ -225,11 +225,7 @@ func (m *Manager) markRetry(j *job, err error, backoff time.Duration) {
 }
 
 func nextBackoff(current time.Duration) time.Duration {
-	next := current * 2
-	if next > 30*time.Second {
-		return 30 * time.Second
-	}
-	return next
+	return 4 * time.Second
 }
 
 func (m *Manager) binaryFor(protocol string) string {
