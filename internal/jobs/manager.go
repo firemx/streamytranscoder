@@ -265,6 +265,9 @@ func (m *Manager) buildArgs(req JobRequest) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(req.Output.Protocol, "rtmp") {
+		args = append(args, "-rtmp_buffer", "1000")
+	}
 	args = append(args, "-f", format, dest)
 	return args, nil
 }
@@ -366,10 +369,19 @@ func outputTarget(req JobRequest) (string, string, error) {
 	case "rtmp":
 		return "flv", dest, nil
 	case "srt":
+		dest = addQuery(dest, "latency", "750")
+		dest = addQuery(dest, "lossmaxttl", "25")
+		dest = addQuery(dest, "oheadbw", "50")
 		dest = addQuery(dest, "streamid", req.Output.StreamID)
 		dest = addQuery(dest, "passphrase", req.Output.Passphrase)
 		return "mpegts", dest, nil
 	case "rist":
+		dest = addQuery(dest, "buffer_size", "1500")
+		dest = addQuery(dest, "rist_profile", "main")
+		dest = addQuery(dest, "pkt_size", "1316")
+		dest = addQuery(dest, "fifo_size", "16384")
+		dest = addQuery(dest, "overrun_nonfatal", "1")
+		dest = addQuery(dest, "loglevel", "debug")
 		dest = addQuery(dest, "secret", req.Output.Secret)
 		return "mpegts", dest, nil
 	default:
