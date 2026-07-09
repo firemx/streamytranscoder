@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -30,12 +31,14 @@ func (s *Server) Router() http.Handler {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.token == "" {
-			next(w, r)
+			writeError(w, http.StatusServiceUnavailable, "worker token is not configured")
 			return
 		}
 		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		legacy := r.Header.Get("X-Streamy-Worker-Token")
-		if auth != s.token && legacy != s.token {
+		authMatches := subtle.ConstantTimeCompare([]byte(auth), []byte(s.token)) == 1
+		legacyMatches := subtle.ConstantTimeCompare([]byte(legacy), []byte(s.token)) == 1
+		if !authMatches && !legacyMatches {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

@@ -44,6 +44,13 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 	if req.Output.Protocol == "" || req.Output.URL == "" {
 		return JobState{}, errors.New("output protocol and url are required")
 	}
+	if err := validateNetworkURL(req.InputURL, map[string]bool{"rtsp": true, "rtmp": true, "rtmps": true, "srt": true, "rist": true, "http": true, "https": true}); err != nil {
+		return JobState{}, fmt.Errorf("invalid input URL: %w", err)
+	}
+	protocol := strings.ToLower(req.Output.Protocol)
+	if err := validateNetworkURL(req.Output.URL, map[string]bool{protocol: true, "rtmps": protocol == "rtmp"}); err != nil {
+		return JobState{}, fmt.Errorf("invalid output URL: %w", err)
+	}
 
 	if _, ok := m.Stop(req.ID); ok {
 		time.Sleep(150 * time.Millisecond)
@@ -74,6 +81,17 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 
 	go m.run(ctx, j)
 	return j.state, nil
+}
+
+func validateNetworkURL(raw string, allowed map[string]bool) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return errors.New("a complete network URL is required")
+	}
+	if !allowed[strings.ToLower(parsed.Scheme)] {
+		return fmt.Errorf("scheme %q is not allowed", parsed.Scheme)
+	}
+	return nil
 }
 
 func (m *Manager) Get(id string) (JobState, bool) {

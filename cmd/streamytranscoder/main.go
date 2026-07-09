@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/firemx/streamytranscoder/internal/api"
 	"github.com/firemx/streamytranscoder/internal/jobs"
@@ -25,12 +26,24 @@ func main() {
 		RTMPBin:    env("STREAMY_TRANSCODER_RTMP_BIN", ""),
 	}
 
+	token := env("STREAMY_TRANSCODER_TOKEN", "")
+	if len(token) < 32 {
+		log.Fatal("STREAMY_TRANSCODER_TOKEN must be configured with at least 32 characters")
+	}
 	manager := jobs.NewManager(cfg)
-	server := api.NewServer(manager, env("STREAMY_TRANSCODER_TOKEN", ""))
+	server := api.NewServer(manager, token)
 	addr := env("STREAMY_TRANSCODER_ADDR", "127.0.0.1:9670")
 
 	log.Printf("streamytranscoder listening on %s", addr)
-	if err := http.ListenAndServe(addr, server.Router()); err != nil {
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           server.Router(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
