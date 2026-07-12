@@ -56,8 +56,7 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	args, err := m.buildArgs(req)
-	if err != nil {
+	if _, err := m.buildArgs(req); err != nil {
 		return JobState{}, err
 	}
 
@@ -71,7 +70,6 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 			Stats:     map[string]any{},
 			StartedAt: nowString(),
 			UpdatedAt: nowString(),
-			Args:      args,
 		},
 	}
 
@@ -151,10 +149,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.update(j.req.ID, func(s *JobState) {
 			s.State = "connecting"
 			s.Attempts++
-			s.Args = args
 			s.UpdatedAt = nowString()
 		})
-		log.Printf("starting job %s: %s %s", j.req.ID, bin, strings.Join(args, " "))
+		log.Printf("starting job %s with configured %s worker", j.req.ID, strings.ToLower(j.req.Output.Protocol))
 
 		if err := cmd.Start(); err != nil {
 			m.markRetry(j, err, backoff)

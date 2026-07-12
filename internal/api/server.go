@@ -34,11 +34,14 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeError(w, http.StatusServiceUnavailable, "worker token is not configured")
 			return
 		}
-		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		legacy := r.Header.Get("X-Streamy-Worker-Token")
+		header := r.Header.Get("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		auth := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
 		authMatches := subtle.ConstantTimeCompare([]byte(auth), []byte(s.token)) == 1
-		legacyMatches := subtle.ConstantTimeCompare([]byte(legacy), []byte(s.token)) == 1
-		if !authMatches && !legacyMatches {
+		if !authMatches {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

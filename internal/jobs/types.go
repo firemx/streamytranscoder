@@ -87,7 +87,6 @@ type JobState struct {
 	StartedAt  string         `json:"startedAt,omitempty"`
 	UpdatedAt  string         `json:"updatedAt,omitempty"`
 	Attempts   int            `json:"attempts"`
-	Args       []string       `json:"args,omitempty"`
 }
 
 func nowString() string {
