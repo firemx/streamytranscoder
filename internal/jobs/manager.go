@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os/exec"
 	"strconv"
@@ -44,11 +45,11 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 	if req.Output.Protocol == "" || req.Output.URL == "" {
 		return JobState{}, errors.New("output protocol and url are required")
 	}
-	if err := validateNetworkURL(req.InputURL, map[string]bool{"rtsp": true, "rtmp": true, "rtmps": true, "srt": true, "rist": true, "http": true, "https": true}); err != nil {
+	if err := validateNetworkURL(req.InputURL, map[string]bool{"rtsp": true, "rtmp": true, "rtmps": true, "srt": true, "rist": true, "http": true, "https": true}, true); err != nil {
 		return JobState{}, fmt.Errorf("invalid input URL: %w", err)
 	}
 	protocol := strings.ToLower(req.Output.Protocol)
-	if err := validateNetworkURL(req.Output.URL, map[string]bool{protocol: true, "rtmps": protocol == "rtmp"}); err != nil {
+	if err := validateNetworkURL(req.Output.URL, map[string]bool{protocol: true, "rtmps": protocol == "rtmp"}, false); err != nil {
 		return JobState{}, fmt.Errorf("invalid output URL: %w", err)
 	}
 
@@ -81,13 +82,37 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 	return j.state, nil
 }
 
-func validateNetworkURL(raw string, allowed map[string]bool) error {
+func validateNetworkURL(raw string, allowed map[string]bool, allowPrivate bool) error {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
 		return errors.New("a complete network URL is required")
 	}
 	if !allowed[strings.ToLower(parsed.Scheme)] {
 		return fmt.Errorf("scheme %q is not allowed", parsed.Scheme)
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if !allowPrivate && (host == "localhost" || strings.HasSuffix(host, ".localhost")) {
+		return errors.New("local destination hosts are not allowed")
+	}
+	if !allowPrivate {
+		addresses := []net.IP{}
+		if ip := net.ParseIP(host); ip != nil {
+			addresses = append(addresses, ip)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resolved, resolveErr := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			if resolveErr != nil || len(resolved) == 0 {
+				return errors.New("destination host could not be resolved")
+			}
+			addresses = resolved
+		}
+		for _, ip := range addresses {
+			if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+				ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+				return errors.New("private destination addresses are not allowed")
+			}
+		}
 	}
 	return nil
 }
