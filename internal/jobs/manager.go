@@ -173,6 +173,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 
 		m.update(j.req.ID, func(s *JobState) {
 			s.State = "connecting"
+			s.ConnectedAt = ""
 			s.Attempts++
 			s.UpdatedAt = nowString()
 		})
@@ -204,6 +205,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			if err == nil {
 				m.update(j.req.ID, func(s *JobState) {
 					s.State = "stopped"
+					s.ConnectedAt = ""
 					s.UpdatedAt = nowString()
 				})
 				return
@@ -245,6 +247,9 @@ func (m *Manager) consumeProgress(id string, line string) {
 			s.Stats["currentKbps"] = bitrateToKbps(value)
 		}
 		if key == "bitrate" || key == "frame" || key == "total_size" || key == "out_time_ms" {
+			if s.State != "running" || s.ConnectedAt == "" {
+				s.ConnectedAt = nowString()
+			}
 			s.State = "running"
 			s.LastSeenAt = nowString()
 		}
@@ -254,6 +259,7 @@ func (m *Manager) consumeProgress(id string, line string) {
 func (m *Manager) markRetry(j *job, err error, backoff time.Duration) {
 	m.update(j.req.ID, func(s *JobState) {
 		s.State = "retrying"
+		s.ConnectedAt = ""
 		s.LastError = err.Error()
 	})
 	timer := time.NewTimer(backoff)

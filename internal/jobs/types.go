@@ -79,14 +79,15 @@ type Metadata struct {
 }
 
 type JobState struct {
-	ID         string         `json:"id"`
-	State      string         `json:"state"`
-	Stats      map[string]any `json:"stats"`
-	LastError  string         `json:"lastError,omitempty"`
-	LastSeenAt string         `json:"lastSeenAt,omitempty"`
-	StartedAt  string         `json:"startedAt,omitempty"`
-	UpdatedAt  string         `json:"updatedAt,omitempty"`
-	Attempts   int            `json:"attempts"`
+	ID          string         `json:"id"`
+	State       string         `json:"state"`
+	Stats       map[string]any `json:"stats"`
+	LastError   string         `json:"lastError,omitempty"`
+	LastSeenAt  string         `json:"lastSeenAt,omitempty"`
+	StartedAt   string         `json:"startedAt,omitempty"`
+	ConnectedAt string         `json:"connectedAt,omitempty"`
+	UpdatedAt   string         `json:"updatedAt,omitempty"`
+	Attempts    int            `json:"attempts"`
 }
 
 func nowString() string {

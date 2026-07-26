@@ -18,3 +18,24 @@ func TestValidateNetworkURLRejectsLocalFileSchemes(t *testing.T) {
 		}
 	}
 }
+
+func TestProgressRecordsConnectionStartAndTransportCounters(t *testing.T) {
+	manager := NewManager(Config{})
+	manager.jobs["output-1"] = &job{state: JobState{ID: "output-1", State: "connecting", Stats: map[string]any{}}}
+
+	manager.consumeProgress("output-1", "frame=1")
+	manager.consumeProgress("output-1", "packetsReceivedLoss=4")
+	state, ok := manager.Get("output-1")
+	if !ok || state.State != "running" || state.ConnectedAt == "" {
+		t.Fatalf("connection start was not recorded: %#v", state)
+	}
+	if state.Stats["packetsReceivedLoss"] != "4" {
+		t.Fatalf("transport counter was not retained: %#v", state.Stats)
+	}
+	connectedAt := state.ConnectedAt
+	manager.consumeProgress("output-1", "frame=2")
+	state, _ = manager.Get("output-1")
+	if state.ConnectedAt != connectedAt {
+		t.Fatalf("connection start changed during the same session: %q -> %q", connectedAt, state.ConnectedAt)
+	}
+}
