@@ -1,3 +1,5 @@
+//go:build streamychecks
+
 package jobs
 
 import "testing"
@@ -37,5 +39,12 @@ func TestProgressRecordsConnectionStartAndTransportCounters(t *testing.T) {
 	state, _ = manager.Get("output-1")
 	if state.ConnectedAt != connectedAt {
 		t.Fatalf("connection start changed during the same session: %q -> %q", connectedAt, state.ConnectedAt)
+	}
+}
+
+func RegressionChecks() []testing.InternalTest {
+	return []testing.InternalTest{
+		{Name: "TestValidateNetworkURLRejectsLocalFileSchemes", F: TestValidateNetworkURLRejectsLocalFileSchemes},
+		{Name: "TestProgressRecordsConnectionStartAndTransportCounters", F: TestProgressRecordsConnectionStartAndTransportCounters},
 	}
 }

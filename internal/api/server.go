@@ -22,6 +22,7 @@ func (s *Server) Router() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("POST /v1/jobs", s.withAuth(s.startJob))
+	mux.HandleFunc("GET /v1/jobs", s.withAuth(s.listJobs))
 	mux.HandleFunc("GET /v1/jobs/{id}", s.withAuth(s.getJob))
 	mux.HandleFunc("POST /v1/jobs/{id}/stop", s.withAuth(s.stopJob))
 	mux.HandleFunc("DELETE /v1/jobs/{id}", s.withAuth(s.stopJob))
@@ -74,6 +75,10 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) listJobs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.manager.List())
 }
 
 func (s *Server) stopJob(w http.ResponseWriter, r *http.Request) {

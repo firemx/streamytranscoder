@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/url"
 	"os/exec"
+	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,15 +18,17 @@ import (
 )
 
 type Manager struct {
-	cfg  Config
-	mu   sync.Mutex
-	jobs map[string]*job
+	cfg       Config
+	lifecycle sync.Mutex
+	mu        sync.Mutex
+	jobs      map[string]*job
 }
 
 type job struct {
 	req    JobRequest
 	cancel context.CancelFunc
 	state  JobState
+	done   chan struct{}
 }
 
 func NewManager(cfg Config) *Manager {
@@ -53,18 +57,26 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 		return JobState{}, fmt.Errorf("invalid output URL: %w", err)
 	}
 
-	if _, ok := m.Stop(req.ID); ok {
-		time.Sleep(150 * time.Millisecond)
-	}
-
 	if _, err := m.buildArgs(req); err != nil {
 		return JobState{}, err
 	}
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	m.mu.Lock()
+	existing := m.jobs[req.ID]
+	if existing != nil && reflect.DeepEqual(existing.req, req) {
+		state := copyState(existing.state)
+		m.mu.Unlock()
+		return state, nil
+	}
+	m.mu.Unlock()
+	m.stop(req.ID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &job{
 		req:    req,
 		cancel: cancel,
+		done:   make(chan struct{}),
 		state: JobState{
 			ID:        req.ID,
 			State:     "connecting",
@@ -78,8 +90,9 @@ func (m *Manager) Start(req JobRequest) (JobState, error) {
 	m.jobs[req.ID] = j
 	m.mu.Unlock()
 
+	state := copyState(j.state)
 	go m.run(ctx, j)
-	return j.state, nil
+	return state, nil
 }
 
 func validateNetworkURL(raw string, allowed map[string]bool, allowPrivate bool) error {
@@ -124,10 +137,26 @@ func (m *Manager) Get(id string) (JobState, bool) {
 	if !ok {
 		return JobState{}, false
 	}
-	return j.state, true
+	return copyState(j.state), true
+}
+
+func (m *Manager) List() []JobState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	states := make([]JobState, 0, len(m.jobs))
+	for _, current := range m.jobs {
+		states = append(states, copyState(current.state))
+	}
+	return states
 }
 
 func (m *Manager) Stop(id string) (JobState, bool) {
+	m.lifecycle.Lock()
+	defer m.lifecycle.Unlock()
+	return m.stop(id)
+}
+
+func (m *Manager) stop(id string) (JobState, bool) {
 	m.mu.Lock()
 	j, ok := m.jobs[id]
 	if !ok {
@@ -136,15 +165,45 @@ func (m *Manager) Stop(id string) (JobState, bool) {
 	}
 	j.cancel()
 	j.state.State = "stopped"
+	j.state.ConnectedAt = ""
+	j.state.LastSeenAt = ""
+	j.state.Stats = map[string]any{}
 	j.state.UpdatedAt = nowString()
-	state := j.state
+	state := copyState(j.state)
 	delete(m.jobs, id)
 	m.mu.Unlock()
+	<-j.done
 	return state, true
 }
 
+func copyState(state JobState) JobState {
+	copy := state
+	if state.Stats != nil {
+		copy.Stats = make(map[string]any, len(state.Stats))
+		for key, value := range state.Stats {
+			copy.Stats[key] = value
+		}
+	}
+	return copy
+}
+
+var diagnosticURL = regexp.MustCompile(`(?i)\b(?:rtsp|rtmps?|srt|rist|https?)://\S+`)
+
+func redactDiagnostic(req JobRequest, line string) string {
+	line = diagnosticURL.ReplaceAllString(line, "[stream URL redacted]")
+	for _, secret := range []string{req.Output.Passphrase, req.Output.Secret, req.Output.StreamID} {
+		if secret != "" {
+			line = strings.ReplaceAll(line, secret, "[redacted]")
+		}
+	}
+	if len(line) > 1000 {
+		line = line[:1000]
+	}
+	return line
+}
+
 func (m *Manager) run(ctx context.Context, j *job) {
-	backoff := 4 * time.Second
+	defer close(j.done)
 	for {
 		select {
 		case <-ctx.Done():
@@ -165,8 +224,9 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
-			m.markRetry(j, err, backoff)
-			backoff = nextBackoff(backoff)
+			if !m.markRetry(ctx, j, err) {
+				return
+			}
 			continue
 		}
 		cmd.Stdout = nil
@@ -174,44 +234,41 @@ func (m *Manager) run(ctx context.Context, j *job) {
 		m.update(j.req.ID, func(s *JobState) {
 			s.State = "connecting"
 			s.ConnectedAt = ""
+			s.LastSeenAt = ""
+			s.LastError = ""
+			s.Stats = map[string]any{}
 			s.Attempts++
 			s.UpdatedAt = nowString()
 		})
 		log.Printf("starting job %s with configured %s worker", j.req.ID, strings.ToLower(j.req.Output.Protocol))
 
 		if err := cmd.Start(); err != nil {
-			m.markRetry(j, err, backoff)
-			backoff = nextBackoff(backoff)
+			if !m.markRetry(ctx, j, err) {
+				return
+			}
 			continue
 		}
 
-		done := make(chan error, 1)
-		go func() {
-			scanner := bufio.NewScanner(stderr)
-			for scanner.Scan() {
-				m.consumeProgress(j.req.ID, scanner.Text())
-			}
-		}()
-		go func() { done <- cmd.Wait() }()
-
-		select {
-		case <-ctx.Done():
+		scanner := bufio.NewScanner(stderr)
+		scanner.Buffer(make([]byte, 4096), 256*1024)
+		for scanner.Scan() {
+			m.consumeProgress(j.req.ID, scanner.Text())
+		}
+		if scanner.Err() != nil {
 			_ = cmd.Process.Kill()
+		}
+		err = cmd.Wait()
+		if ctx.Err() != nil {
 			return
-		case err := <-done:
-			if ctx.Err() != nil {
-				return
-			}
-			if err == nil {
-				m.update(j.req.ID, func(s *JobState) {
-					s.State = "stopped"
-					s.ConnectedAt = ""
-					s.UpdatedAt = nowString()
-				})
-				return
-			}
-			m.markRetry(j, err, backoff)
-			backoff = nextBackoff(backoff)
+		}
+		if scanner.Err() != nil {
+			err = fmt.Errorf("read worker progress: %w", scanner.Err())
+		}
+		if err == nil {
+			err = errors.New("live input/output ended (EOF)")
+		}
+		if !m.markRetry(ctx, j, err) {
+			return
 		}
 	}
 }
@@ -233,7 +290,12 @@ func (m *Manager) consumeProgress(id string, line string) {
 	parts := strings.SplitN(line, "=", 2)
 	if len(parts) != 2 {
 		if strings.Contains(strings.ToLower(line), "error") || strings.Contains(strings.ToLower(line), "failed") {
-			m.update(id, func(s *JobState) { s.LastError = line })
+			m.mu.Lock()
+			if current := m.jobs[id]; current != nil {
+				current.state.LastError = redactDiagnostic(current.req, line)
+				current.state.UpdatedAt = nowString()
+			}
+			m.mu.Unlock()
 		}
 		return
 	}
@@ -256,22 +318,24 @@ func (m *Manager) consumeProgress(id string, line string) {
 	})
 }
 
-func (m *Manager) markRetry(j *job, err error, backoff time.Duration) {
+func (m *Manager) markRetry(ctx context.Context, j *job, err error) bool {
 	m.update(j.req.ID, func(s *JobState) {
 		s.State = "retrying"
 		s.ConnectedAt = ""
-		s.LastError = err.Error()
+		s.LastSeenAt = ""
+		s.Stats = map[string]any{}
+		if s.LastError == "" {
+			s.LastError = redactDiagnostic(j.req, err.Error())
+		}
 	})
-	timer := time.NewTimer(backoff)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-	case <-time.After(backoff):
+		return true
+	case <-ctx.Done():
+		return false
 	}
-}
-
-func nextBackoff(current time.Duration) time.Duration {
-	return 4 * time.Second
 }
 
 func (m *Manager) binaryFor(protocol string) string {
@@ -293,7 +357,7 @@ func (m *Manager) binaryFor(protocol string) string {
 }
 
 func (m *Manager) buildArgs(req JobRequest) ([]string, error) {
-	args := []string{"-hide_banner", "-v", "info", "-stats", "-progress", "pipe:2", "-rtsp_transport", "tcp", "-i", req.InputURL}
+	args := []string{"-hide_banner", "-nostdin", "-v", "info", "-nostats", "-progress", "pipe:2", "-rtsp_transport", "tcp", "-i", req.InputURL}
 	if m.cfg.Mode == ModeTranscoder && req.Video.LogoOverlay.Enabled && req.Video.LogoOverlay.Path != "" && req.Video.Codec != "copy" {
 		args = append(args, "-i", req.Video.LogoOverlay.Path)
 	}
