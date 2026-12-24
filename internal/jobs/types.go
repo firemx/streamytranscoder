@@ -38,6 +38,8 @@ type OutputConfig struct {
 	StreamID   string `json:"streamId,omitempty"`
 	Passphrase string `json:"passphrase,omitempty"`
 	Secret     string `json:"secret,omitempty"`
+	// SCTE35: the receiver wants ad markers in the stream (SRT and RIST).
+	SCTE35 bool `json:"scte35,omitempty"`
 }
 
 type MediaConfig struct {

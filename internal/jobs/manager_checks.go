@@ -2,7 +2,11 @@
 
 package jobs
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
 func TestValidateNetworkURLRejectsLocalFileSchemes(t *testing.T) {
 	allowed := map[string]bool{"rtsp": true, "srt": true}
@@ -44,7 +48,27 @@ func TestProgressRecordsConnectionStartAndTransportCounters(t *testing.T) {
 
 func RegressionChecks() []testing.InternalTest {
 	return []testing.InternalTest{
+		{Name: "TestAdMarkersWrapTheMediaTool", F: TestAdMarkersWrapTheMediaTool},
 		{Name: "TestValidateNetworkURLRejectsLocalFileSchemes", F: TestValidateNetworkURLRejectsLocalFileSchemes},
 		{Name: "TestProgressRecordsConnectionStartAndTransportCounters", F: TestProgressRecordsConnectionStartAndTransportCounters},
+	}
+}
+
+func TestAdMarkersWrapTheMediaTool(t *testing.T) {
+	executable, _ := os.Executable()
+	req := JobRequest{ID: "9", ChannelID: "7", Output: OutputConfig{Protocol: "srt", SCTE35: true}}
+	t.Setenv("STREAMY_SCTE35_BIN", executable)
+	bin, args := markedCommand(req, "tool", []string{"-i", "x", "srt://y"})
+	if bin != executable || strings.Join(args, " ") != "wrap --channel 7 --output 9 -- tool -i x srt://y" {
+		t.Fatalf("%s %v", bin, args)
+	}
+	t.Setenv("STREAMY_SCTE35_BIN", "/not/installed")
+	if bin, _ := markedCommand(req, "tool", nil); bin != "tool" {
+		t.Fatal("without the marker program the programme must still go out")
+	}
+	req.Output.Protocol = "rtmp"
+	t.Setenv("STREAMY_SCTE35_BIN", executable)
+	if bin, _ := markedCommand(req, "tool", nil); bin != "tool" {
+		t.Fatal("RTMP carries no markers")
 	}
 }

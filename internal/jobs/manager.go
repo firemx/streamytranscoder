@@ -221,6 +221,7 @@ func (m *Manager) run(ctx context.Context, j *job) {
 			return
 		}
 
+		bin, args = markedCommand(j.req, bin, args)
 		cmd := exec.CommandContext(ctx, bin, args...)
 		stderr, err := cmd.StderrPipe()
 		if err != nil {
